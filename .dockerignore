@@ -1,2 +1,13 @@
+.git
 vendor
+node_modules
 .env
+.env.*
+!.env.example
+.npm-cache
+storage/keys/*.key
+storage/logs/*.log
+velo_identity
+composer-setup.php
+prisma
+tests
