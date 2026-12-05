@@ -1,56 +1,37 @@
-# Velo Identity Driver Service
+# VELO — Identity & Driver Service (`Velo-identity-driver-service`)
 
-O `identity-driver-service` é um microserviço da Velo responsável por gerenciar a identidade e a validação de motoristas parceiros. Este serviço controla estados críticos (aprovação, rejeição, suspensão) e valida documentos, garantindo segurança transacional.
+Serviço centralizado de Identidade (IdP OIDC/JWT), gestão de usuários, sessões/refresh tokens e aprovação concorrente de motoristas do ecossistema **VELO**.
 
-## 🏗️ Arquitetura Tridimensional (3D)
+## Stack & Segurança
+- **Linguagem / Framework:** PHP 8.4 + Laravel 13
+- **Banco de Dados:** PostgreSQL 15 dedicado (`velo_identity`)
+- **Criptografia de Senhas:** `Argon2id` (`HASH_DRIVER=argon2id`)
+- **JWT:** Assinatura assimétrica **RS256** (`firebase/php-jwt`) com chaves RSA-2048 geradas em runtime pelo `entrypoint.sh` no volume `velo-identity-keys` (nunca versionadas no Git)
+- **Claims emitidas:** `iss` (`velo-identity`), `aud` (`velo-ecosystem`), `sub`, `iat`, `exp`, `jti`, `role`, `roles`, `email`
+- **Revogação & Sessões:** Refresh tokens persistidos com hash SHA-256 na tabela `refresh_tokens` com rotação no `/auth/refresh` e blacklist de `jti` em tempo real no `/auth/logout`
+- **Container:** Non-root (`USER www-data`), migrations e seed automáticos no boot
 
-O projeto adota uma arquitetura em camadas focada no isolamento do Domínio. Isso previne o acoplamento excessivo com frameworks de banco de dados (como o ORM do Laravel) e garante que as regras de negócio sejam testáveis de forma unitária e independente.
+## Arquitetura em Camadas
+- **Aplicação (`app/Application`, `app/Infrastructure/Http`):** `DriverApprovalUseCase`, controllers REST, FormRequests com validação estrita (`role` restrito a `in:passenger,driver`) e middlewares `JwtAuthMiddleware` (`jwt.auth`) e `RequireRoleMiddleware` (`role:*`).
+- **Domínio (`app/Domain`):** Entidade `Driver` e contrato `DriverRepositoryInterface`.
+- **Infraestrutura (`app/Infrastructure/Persistence`, `app/Infrastructure/Security`):** `JwtService`, modelos Eloquent (`User`, `Driver`) e `EloquentDriverRepository` com lock otimista condicional (`updateStatusSafe`).
 
-As camadas principais são:
+## Principais Endpoints (via API Gateway `/api/v1`)
 
-1. **Application (Aplicação):**
-   - Lida com o tráfego externo (HTTP, Console, Eventos).
-   - Diretórios: `app/Application/Http/Controllers`, `app/Application/DTOs`
-   - O papel desta camada é validar a entrada, passar para o serviço de domínio apropriado e formatar a resposta.
+| Método | Rota | Acesso | Descrição |
+|---|---|---|---|
+| `POST` | `/api/v1/users/register` | Público | Cadastro de `passenger` ou `driver` (bloqueia `admin` com `422`) |
+| `POST` | `/api/v1/auth/login` | Público (rate-limited no Gateway) | Emite `access_token` (RS256) e `refresh_token` |
+| `POST` | `/api/v1/auth/refresh` | Público | Rotaciona `refresh_token` e emite novo par de tokens |
+| `POST` | `/api/v1/auth/logout` | JWT (`jwt.auth`) | Revoga `jti` na blacklist e invalida refresh tokens |
+| `GET` | `/api/v1/auth/certs` | Público (JWKS) | Expõe chaves públicas RSA (`kty`, `alg`, `kid`, `n`, `e`) |
+| `GET` | `/api/v1/auth/verify` | **Interno (`internal-net`)** | Introspecção síncrona de token + checagem de blacklist |
+| `GET` | `/api/v1/me` | JWT (`jwt.auth`) | Perfil do usuário autenticado (também `PATCH /`, `PUT /password`, `GET /sessions`, `DELETE /account`) |
+| `POST` | `/api/v1/drivers/{driverId}/approve` | JWT + **`ADMIN`** | Aprovação de motorista protegida contra race condition (`409 Conflict`) |
 
-2. **Domain (Domínio):**
-   - Coração da aplicação. Contém apenas código PHP puro, totalmente independente de Eloquent ou Frameworks externos.
-   - Diretórios: `app/Domain/Entities`, `app/Domain/Services`, `app/Domain/Interfaces`
-   - **Exemplo**: O serviço `DriverApprovalService` orquestra as mudanças de estado, enquanto o contrato `IDriverRepository` define como os dados são lidos e gravados de forma segura.
-
-3. **Infrastructure (Infraestrutura):**
-   - Implementa detalhes técnicos e interações com o mundo externo, como banco de dados (Eloquent), filas, ou APIs externas.
-   - Diretórios: `app/Infrastructure/Models`, `app/Infrastructure/Repositories`
-   - Os repositórios concretos implementam as interfaces definidas no Domínio e realizam o mapeamento dos Models do banco para Entidades Puras.
-
-## 🔒 Prevenção de Concorrência (Race Conditions)
-
-Operações críticas de validação de motoristas são protegidas contra concorrência por meio de **Update Atômico (Lock Otimista)**. A abordagem é implementada no método `updateStatusSafe` da infraestrutura:
-
-1. A atualização do banco usa query conditions estritas `where('status', $oldStatus)`.
-2. Isso evita que dois processos modifiquem simultaneamente o status de um motorista sem saber da alteração um do outro.
-3. Se houver falha na alteração, o Serviço de Domínio emite um `ConflictHttpException` (HTTP 409 Conflict), evitando estados corrompidos.
-
-## 🚀 Instalação e Configuração
-
-Certifique-se de que as dependências estejam instaladas e de atualizar o mapeamento de classes do composer:
+## Testes Automatizados (PHPUnit)
 
 ```bash
-# Instalar dependências
-composer install
-
-# Atualizar autoload para os novos namespaces (app/Domain, app/Infrastructure, etc)
-composer dump-autoload
-
-# Configurar o ambiente
-cp .env.example .env
-php artisan key:generate
-
-# Rodar migrations (se aplicável)
-php artisan migrate
+php artisan test
 ```
-
-## 🧪 Padrões de Qualidade
-
-1. **Dependência Invertida**: Modelos Eloquent (`App\Infrastructure\Models`) nunca são instanciados ou mencionados na pasta `app/Domain`.
-2. **Entidades Imutáveis**: Entidades de domínio priorizam propriedades `readonly` para assegurar que modificações de estado só aconteçam de forma declarativa e controlada.
+Inclui `AuthJwtSecurityTest` (bloqueio de role injection, JWKS, refresh rotation e revogação de `jti`) e `DriverApprovalIntegrationTest` (RBAC `401`/`403`, aprovação `200` e conflito concorrente `409`).
